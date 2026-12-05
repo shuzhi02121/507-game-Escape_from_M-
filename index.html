@@ -215,7 +215,7 @@ const CONFIG = {
     limiterThreshold: -9, lateLimit: 0.24,
     // 总音量、采样补偿和各音色的基础音量集中配置。
     volumes: {
-      master: 0.74, effects: 0.5, titleEcho: { wet: 0.95, decay: 0.62 },
+      master: 0.74, effects: 0.5, titleReverb: { level: 1, wetDry: 0.4, earlyWetDry: 0 },
       music: { horror: 0.028 * 1.8 * 1.5, calm: 0.023 * 1.8 },
       samples: { phoneBuzz: 0.20, titleShot: 0.452 * 0.8, gameShot: 0.452 * 0.8,
         reload: 0.750 * 0.8, glassOne: 0.741 * 0.8, glassTwo: 1.349 * 0.8,
@@ -224,7 +224,8 @@ const CONFIG = {
       synth: { typewriter: 0.034, footstep: 0.078, mutate: 0.16,
         recordScratch: 0.27, elevator: 0.093, liftKnock: 0.25 }
     },
-    titleEcho: { repeats: 3, interval: 0.21, lowpass: 1150 },
+    titleReverb: { irSeconds: 1.5, decay: 6, onset: 0.008, endFade: 0.035, lowpass: 2300,
+      fallback: { delay: 0.022, feedback: 0.16, lowpass: 1250 } },
     glassTrim: { threshold: 0.01, padding: 0.005 },
     phoneBuzz: { start: null, end: null, silenceGap: 0.05, fallbackDuration: 2, shakeRate: 112, shakePixels: 2 },
     music: {
@@ -443,7 +444,7 @@ const CONFIG = {
     hitStun: 0.2, interruptStun: 0.4, contactDamage: 1,
     attack: { range: 39, charge: 0.5, speed: 305, distance: 82, recovery: 0.48 } },
   boss: { radius: 20, speedMultiplier: 1.15, contactDamage: 1, hitStun: 0.35, recovery: 0.85,
-    attack: { range: 112, charge: 0.55, speed: 510, distance: 146, recovery: 0.7 } },
+    attack: { range: 76, charge: 0.55, speed: 510, distance: 146, recovery: 0.7 } },
   bullet: { speed: 690, hostileSpeed: 310, lifetime: 1.5, radius: 2 },
   stairsSpawn: { interval: 4.5, fastInterval: 1, dwell: 5 },
   intro: {
@@ -716,7 +717,7 @@ function makeEnemy(position, type, primary = false, shooter = false) {
   return {
     ...point(position), ...stats, type, primary, shooter, home: point(position),
     hp: type === 'boss' ? undefined : CONFIG.zombie.hp[shooter ? 1 : 0], stun: 0, recoveryLeft: 0,
-    action: 'chase', actionLeft: 0, lungeLeft: 0,
+    action: 'chase', actionLeft: 0, lungeLeft: 0, lungeHasHit: false,
     angle: Math.PI / 2, awake: type === 'boss', cooldown: 1.1, routeTimer: 0,
     phase: position[0] / 37
   };
@@ -830,7 +831,7 @@ function updatePlayer(dt, canShoot = true) {
   }
 }
 
-// 飞扑的方向在蓄力开始时锁定。碰墙、命中或走完距离都会结束动作。
+// 飞扑方向在蓄力开始时锁定。Boss 命中后仍沿原方向走完这一扑，墙体照常阻挡。
 function recoverEnemy(enemy) {
   enemy.action = 'recover';
   enemy.actionLeft = enemy.attack.recovery;
@@ -842,12 +843,19 @@ function updateLunge(enemy, dt) {
   const previous = { x: enemy.x, y: enemy.y };
   move(enemy, Math.cos(enemy.angle) * travel, Math.sin(enemy.angle) * travel);
   enemy.lungeLeft -= travel;
-  if (distance(enemy, player) <= enemy.radius + player.radius && clearPath(enemy, player)) {
+  if (!enemy.lungeHasHit && touchesEnemyPlayer(enemy)) {
     damagePlayer(enemy.contactDamage);
-    recoverEnemy(enemy);
-  } else if (enemy.lungeLeft <= 0 || distance(previous, enemy) < travel * 0.5) {
-    recoverEnemy(enemy);
+    enemy.lungeHasHit = true;
+    if (enemy.type !== 'boss') {
+      recoverEnemy(enemy);
+      return;
+    }
   }
+  if (enemy.lungeLeft <= 0 || distance(previous, enemy) < travel * 0.5) recoverEnemy(enemy);
+}
+
+function touchesEnemyPlayer(enemy) {
+  return distance(enemy, player) <= enemy.radius + player.radius && clearPath(enemy, player);
 }
 
 function updateEnemy(enemy, dt) {
@@ -856,15 +864,19 @@ function updateEnemy(enemy, dt) {
     return;
   }
   enemy.recoveryLeft = Math.max(0, enemy.recoveryLeft - dt);
-  if (enemy.action === 'windup' || enemy.action === 'recover') {
+  if (enemy.action === 'windup') {
     enemy.actionLeft = Math.max(0, enemy.actionLeft - dt);
     if (enemy.actionLeft <= 0) {
-      if (enemy.action === 'windup') {
-        enemy.action = 'lunge';
-        enemy.lungeLeft = enemy.attack.distance;
-      } else enemy.action = 'chase';
+      enemy.action = 'lunge';
+      enemy.lungeLeft = enemy.attack.distance;
+      enemy.lungeHasHit = false;
     }
     return;
+  }
+  if (enemy.action === 'recover') {
+    enemy.actionLeft = Math.max(0, enemy.actionLeft - dt);
+    if (enemy.actionLeft <= 0) enemy.action = 'chase';
+    if (enemy.type !== 'boss') return;
   }
   if (enemy.action === 'lunge') {
     updateLunge(enemy, dt);
@@ -873,7 +885,7 @@ function updateEnemy(enemy, dt) {
   const gap = distance(enemy, player);
   const visiblePlayer = gap < CONFIG.zombie.wakeRange && clearPath(enemy, player);
   enemy.awake ||= visiblePlayer || enemy.type === 'coworker' || enemy.type === 'reinforcement';
-  if (enemy.awake && gap <= enemy.attack.range && clearPath(enemy, player)) {
+  if (enemy.action === 'chase' && enemy.awake && gap <= enemy.attack.range && clearPath(enemy, player)) {
     enemy.action = 'windup';
     enemy.actionLeft = enemy.attack.charge;
     enemy.angle = Math.atan2(player.y - enemy.y, player.x - enemy.x);
@@ -905,6 +917,7 @@ function updateEnemy(enemy, dt) {
     enemy.angle = Math.atan2(target.y - enemy.y, target.x - enemy.x);
     move(enemy, (target.x - enemy.x) * step, (target.y - enemy.y) * step);
   }
+  if (enemy.type === 'boss' && touchesEnemyPlayer(enemy)) damagePlayer(enemy.contactDamage);
   enemy.cooldown -= dt;
   if (enemy.shooter && enemy.awake && enemy.cooldown <= 0 && gap > 45 &&
       gap < CONFIG.zombie.shotRange && clearPath(enemy, player)) {
@@ -916,11 +929,12 @@ function updateEnemy(enemy, dt) {
 function hitEnemy(enemy) {
   const attacking = enemy.action === 'windup' || enemy.action === 'lunge';
   if (enemy.type === 'boss') {
-    // 保留追逐间隙，避免 Boss 被连续射击永久定在原地。飞扑可被打断。
-    if (attacking || enemy.stun <= 0 && enemy.recoveryLeft <= 0) {
+    // 只在蓄力阶段打断飞扑；离地后让动作完成。保留中弹之间的追逐间隙。
+    if (enemy.action === 'lunge') return;
+    if (enemy.action === 'windup' || enemy.stun <= 0 && enemy.recoveryLeft <= 0) {
       enemy.stun = enemy.hitStun;
       enemy.recoveryLeft = enemy.recovery;
-      enemy.action = 'chase';
+      if (enemy.action !== 'recover') enemy.action = 'chase';
       enemy.routeTimer = 0;
     }
     return;
@@ -1094,7 +1108,7 @@ const input = { keys: new Set(), mouse: { x: VIEW_W / 2, y: VIEW_H / 2 - 50 }, f
 const AudioManager = (() => {
   const cache = new Map();
   const pending = new Map();
-  let context, mix, effectsGain, pauseGain, echoInput, breakIndex = 0, bossTrack;
+  let context, mix, effectsGain, pauseGain, reverbInput, breakIndex = 0, bossTrack;
   let audioPaused = false, pauseTimer, playbackGeneration = 0, resumeLogged = false;
   const volumes = CONFIG.audio.volumes;
   const log = (...args) => console.log('[逃离M+ 音频]', ...args);
@@ -1296,35 +1310,69 @@ const AudioManager = (() => {
     return volumes.master * (volumes.samples[key] ?? 1);
   }
 
-  // 有限级联延迟，每级衰减后再送入下一次延迟，留下固定次数的低沉回声。
-  // 通道挂在共享音频上下文中，干声结束或切换标题时不会清掉它的缓冲。
-  function connectTitleEcho(shotGain) {
-    try {
-      if (!echoInput) {
-        const { repeats, interval, lowpass } = CONFIG.audio.titleEcho;
-        const { wet: wetLevel, decay } = volumes.titleEcho;
-        const filter = context.createBiquadFilter(), wet = context.createGain();
-        filter.type = 'lowpass';
-        filter.frequency.value = lowpass;
-        filter.Q.value = 0.7;
-        wet.gain.value = wetLevel;
-        wet.connect(effectsGain);
-        let previous = filter;
-        for (let index = 0; index < repeats; index++) {
-          const delay = context.createDelay(interval), tap = context.createGain();
-          delay.delayTime.value = interval;
-          tap.gain.value = decay;
-          previous.connect(delay).connect(tap);
-          tap.connect(wet);
-          previous = tap;
-        }
-        echoInput = filter;
+  // 生成双声道扩散残响，没有离散的重复脉冲；缓入和尾部淡出保留自然衰减。
+  function createTitleImpulse(settings) {
+    const rate = context.sampleRate;
+    const count = Math.ceil(settings.irSeconds * rate);
+    const buffer = context.createBuffer(2, count, rate);
+    const damping = 1 - Math.exp(-2 * Math.PI * settings.lowpass / rate);
+    for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+      const samples = buffer.getChannelData(channel);
+      let filtered = 0, energy = 0;
+      for (let index = 0; index < count; index++) {
+        filtered += damping * (Math.random() * 2 - 1 - filtered);
+        const seconds = index / rate;
+        const onset = clamp(seconds / settings.onset, 0, 1);
+        const tail = clamp((count - 1 - index) / (rate * settings.endFade), 0, 1);
+        const value = filtered * Math.exp(-settings.decay * index / count) * onset * tail;
+        samples[index] = value;
+        energy += value * value;
       }
-      shotGain.connect(echoInput);
-    } catch {}
+      if (energy <= 0) throw new Error('枪声混响脉冲响应为空');
+      const normalize = 1 / Math.sqrt(energy);
+      for (let index = 0; index < count; index++) samples[index] *= normalize;
+    }
+    return buffer;
   }
 
-  function play(key, { immediate = false, titleEcho = false } = {}) {
+  function titleReverbInput() {
+    if (reverbInput) return reverbInput;
+    const settings = CONFIG.audio.titleReverb;
+    try {
+      const convolver = context.createConvolver();
+      convolver.normalize = false; // 由上面的生成器统一控制脉冲响应能量。
+      convolver.buffer = createTitleImpulse(settings);
+      convolver.connect(effectsGain);
+      reverbInput = convolver;
+    } catch {
+      // 无卷积支持时使用极短且逐圈变暗的反馈，不产生原先可数的回声。
+      const { delay: seconds, feedback, lowpass } = settings.fallback;
+      const filter = context.createBiquadFilter(), delay = context.createDelay(seconds);
+      const feedbackGain = context.createGain();
+      filter.type = 'lowpass';
+      filter.frequency.value = lowpass;
+      delay.delayTime.value = seconds;
+      feedbackGain.gain.value = feedback;
+      filter.connect(delay);
+      delay.connect(feedbackGain).connect(filter);
+      delay.connect(effectsGain);
+      reverbInput = filter;
+    }
+    return reverbInput;
+  }
+
+  function connectTitleReverb(shotGain, ratio) {
+    if (ratio <= 0) return;
+    try {
+      const input = titleReverbInput();
+      const wet = context.createGain();
+      wet.gain.value = ratio * volumes.titleReverb.level;
+      shotGain.connect(wet).connect(input);
+      return wet;
+    } catch {} // 回退节点不可用时仍照常播放干声。
+  }
+
+  function play(key, { immediate = false, reverb = 0 } = {}) {
     if (!ready()) return;
     const trigger = context.currentTime, generation = playbackGeneration;
     const playBuffer = item => {
@@ -1334,14 +1382,20 @@ const AudioManager = (() => {
         source.buffer = item.buffer;
         gain.gain.value = soundLevel(key);
         source.connect(gain).connect(mix);
-        if (titleEcho) connectTitleEcho(gain);
-        source.onended = () => { source.disconnect(); gain.disconnect(); };
+        const wet = connectTitleReverb(gain, reverb);
+        // 只释放发声节点，残响保留在 AudioManager 的共享音频图中。
+        source.onended = () => { source.disconnect(); gain.disconnect(); wet?.disconnect(); };
         if (item.duration === undefined) source.start(0, item.start);
         else if (item.duration > 0) source.start(0, item.start, item.duration);
       } catch {}
     };
     if (cache.has(key)) playBuffer(cache.get(key));
     else if (!immediate) pending.get(key)?.then(playBuffer);
+  }
+
+  function playTitleShot(last = false) {
+    const { wetDry, earlyWetDry } = volumes.titleReverb;
+    play('titleShot', { reverb: last ? wetDry : earlyWetDry });
   }
 
   function phoneVibration() {
@@ -1588,7 +1642,7 @@ const AudioManager = (() => {
   }
 
   document.addEventListener?.('visibilitychange', () => { if (document.hidden && !audioPaused) stopBoss(); });
-  return { unlock, titleInput, musicEvent, setPaused, play, fracture, tone, special, phoneVibration, stopBoss, updateBoss, pumpMusic };
+  return { unlock, titleInput, musicEvent, setPaused, play, playTitleShot, fracture, tone, special, phoneVibration, stopBoss, updateBoss, pumpMusic };
 })();
 const { unlock: enableAudio, play: playSound, fracture: playFracture,
   stopBoss: stopBossSteps, updateBoss: syncBossSteps } = AudioManager;
@@ -3920,12 +3974,12 @@ function makeCorridor(T, output, config, reduced) {
       const progress = (now - transitionAt) / 1000;
       while (fired < config.shots.length && progress >= config.shots[fired]) {
         if (fired === config.shots.length - 1) {
-          playSound('titleShot', { titleEcho: true });
+          AudioManager.playTitleShot(true);
           black.hidden = false;
           enterGame();
           return;
         }
-        playSound('titleShot');
+        AudioManager.playTitleShot();
         playFracture();
         strike(fired, now);
         fired++;
